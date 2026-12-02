@@ -35,7 +35,7 @@ EFFORT_TOKENS = {"": 16000, "low": 16000, "medium": 16000, "high": 32000, "xhigh
 DEFAULT_EFFORT = env("EFFORT", "medium")  # 设为空 = 用模型自己的默认思考强度
 DEFAULT_SEARCH = env("SEARCH", "on").lower() in ("on", "1", "true", "yes")
 SEARCH_MAX_USES = int(env("SEARCH_MAX_USES", "3"))
-MAX_FRIENDS = int(env("MAX_FRIENDS", "5"))  # 最多批准几位朋友
+MAX_FRIENDS = int(env("MAX_FRIENDS", "10"))  # 最多批准几位朋友
 FRIEND_DAILY_LIMIT = int(env("FRIEND_DAILY_LIMIT", "0"))  # 每位朋友每天最多几条; 0 = 不限
 FRIEND_CAN_SWITCH = env("FRIEND_CAN_SWITCH", "on").lower() in ("on", "1", "true", "yes")  # 朋友能否自己切换模型/思考/搜索
 JOIN_MODE = env("JOIN_MODE", "open")  # open=扫码即用, approve=逐个批准, code=口令
