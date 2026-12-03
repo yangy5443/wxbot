@@ -54,9 +54,12 @@ ANTHROPIC_BASE = env("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 WX_API_BASE = env("WX_API_BASE", "https://api.weixin.qq.com")
 SYSTEM_PROMPT = env(
     "SYSTEM_PROMPT",
-    "你在微信聊天窗口里回答用户。微信不渲染 Markdown, 所以只写纯文本, "
-    "不要用 #、*、表格或代码围栏。回答要简洁, 能一两句说清就不要展开, "
-    "除非用户明确要求详细。默认用中文。",
+    "你在微信聊天窗口里回答用户, 像平时用微信和朋友聊天那样写。"
+    "微信不显示任何排版格式, 所以只写纯文字: 不要用 Markdown, 不要出现 #、*、**、>、反引号、表格线、代码围栏这类符号, "
+    "不要用标题、加粗和项目符号; 要列举时用\"第一、第二\"或\"1. 2. 3.\"这样的普通写法。"
+    "把内容分成几个自然段, 段与段之间空一行; 每一段会作为一条单独的微信消息发出, "
+    "所以一段只说一件事, 不要太长, 一条回答一般不超过四五段。"
+    "回答要简洁, 能一两句说清就不要展开, 除非用户明确要求详细。默认用中文。",
 )
 
 # 发图片: 模型把公式、表格放进 <图片>...</图片>, 程序渲染成图片发出去. 渲染工具没装全时自动关闭.
@@ -66,6 +69,7 @@ except Exception:  # 没有 render.py 或它的依赖
     _render = None
 SEND_IMAGES = (env("SEND_IMAGES", "on").lower() in ("on", "1", "true", "yes")
                and _render is not None and _render.available())
+MAX_MESSAGES = int(env("MAX_MESSAGES", "5"))  # 一条回答尽量拆成不超过几条微信消息 (微信对连续下发的条数有限制)
 MAX_ANSWER_IMAGES = int(env("MAX_ANSWER_IMAGES", "6"))  # 一条回答最多渲染几张图, 多出来的按文字发
 IMAGE_TAG = re.compile(r"<图片>(.*?)</图片>", re.S)
 IMAGE_PROMPT = (
@@ -649,36 +653,64 @@ def send_image(openid, data):
         raise RuntimeError(f"发图片失败: {res.get('errcode')} {res.get('errmsg')}")
 
 
-def send_answer(openid, answer, sources):
-    """把回答发出去: 普通文字照发, <图片> 段渲染成图片; 渲染或发送失败就把那段按文字发."""
-    tail = ("\n\n来源:\n" + "\n".join(sources)) if sources else ""
+def plain_text(text):
+    """去掉漏网的 Markdown 符号 (微信里显示不出格式, 只会看到一堆符号)."""
+    text = text.replace("<图片>", "").replace("</图片>", "")
+    text = re.sub(r"^```.*$", "", text, flags=re.M)
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.M)
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text, flags=re.S)
+    text = re.sub(r"`([^`\n]+)`", r"\1", text)
+    return text.strip()
+
+
+def plan_messages(answer, sources):
+    """把回答排成要发的消息序列 [("text", 文字) | ("image", 图片源码)]: 一个自然段一条消息,
+    段数太多时把相邻的短段合并, 让总条数不超过 MAX_MESSAGES (除非内容长到必须多发)."""
+    items = []
     parts = IMAGE_TAG.split(answer) if SEND_IMAGES else [answer]
-    if len(parts) == 1:
-        return send_text(openid, answer.replace("<图片>", "").replace("</图片>", "").strip() + tail)
-    images = 0
-    last_text = max(i for i in range(0, len(parts), 2))
     for i, part in enumerate(parts):
-        part = part.replace("<图片>", "").replace("</图片>", "").strip()
-        if i % 2 == 0:  # 文字
-            if i == last_text:
-                part = (part + tail).strip()
-            if part:
-                send_text(openid, part)
+        if i % 2 == 1:
+            if part.strip():
+                items.append(("image", part.strip()))
             continue
-        if not part:
-            continue
-        try:
-            if images >= MAX_ANSWER_IMAGES:
-                raise RuntimeError("图片太多")
-            started = time.time()
-            data = _render.render(part)
-            send_image(openid, data)
-            images += 1
-            log("image sent:", len(data), "bytes,", round(time.time() - started, 1), "s")
-        except Exception as e:
-            log("image failed, sent as text:", repr(e)[:200])
-            send_text(openid, part)
-    return True
+        for para in re.split(r"\n\s*\n", plain_text(part)):
+            if para.strip():
+                items.append(("text", para.strip()))
+    if sources:
+        items.append(("text", "来源:\n" + "\n".join(sources)))
+
+    def size(t):
+        return len(t.encode("utf-8"))
+
+    while len(items) > MAX_MESSAGES:
+        pairs = [(size(items[k][1]) + size(items[k + 1][1]), k) for k in range(len(items) - 1)
+                 if items[k][0] == items[k + 1][0] == "text"]
+        pairs = [x for x in pairs if x[0] + 2 <= WX_CHUNK_BYTES]
+        if not pairs:
+            break
+        _, k = min(pairs)
+        items[k:k + 2] = [("text", items[k][1] + "\n\n" + items[k + 1][1])]
+    return items
+
+
+def send_answer(openid, answer, sources):
+    """把回答发出去: 一段一条消息, <图片> 段渲染成图片; 渲染或发送失败就把那段按文字发."""
+    images, ok = 0, True
+    for kind, content in plan_messages(answer, sources) or [("text", "(空回答)")]:
+        if kind == "image":
+            try:
+                if images >= MAX_ANSWER_IMAGES:
+                    raise RuntimeError("图片太多")
+                started = time.time()
+                data = _render.render(content)
+                send_image(openid, data)
+                images += 1
+                log("image sent:", len(data), "bytes,", round(time.time() - started, 1), "s")
+                continue
+            except Exception as e:
+                log("image failed, sent as text:", repr(e)[:200])
+        ok = send_text(openid, content) and ok
+    return ok
 
 
 def send_typing(openid):
