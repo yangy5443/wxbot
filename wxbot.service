@@ -17,6 +17,9 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# 渲染图片时会临时启动一个无界面浏览器; 给整个服务的内存设上限, 超了只杀掉浏览器, 不拖垮服务器
+MemoryMax=600M
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target

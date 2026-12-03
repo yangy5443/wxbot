@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -56,6 +57,22 @@ SYSTEM_PROMPT = env(
     "你在微信聊天窗口里回答用户。微信不渲染 Markdown, 所以只写纯文本, "
     "不要用 #、*、表格或代码围栏。回答要简洁, 能一两句说清就不要展开, "
     "除非用户明确要求详细。默认用中文。",
+)
+
+# 发图片: 模型把公式、表格放进 <图片>...</图片>, 程序渲染成图片发出去. 渲染工具没装全时自动关闭.
+try:
+    import render as _render
+except Exception:  # 没有 render.py 或它的依赖
+    _render = None
+SEND_IMAGES = (env("SEND_IMAGES", "on").lower() in ("on", "1", "true", "yes")
+               and _render is not None and _render.available())
+MAX_ANSWER_IMAGES = int(env("MAX_ANSWER_IMAGES", "6"))  # 一条回答最多渲染几张图, 多出来的按文字发
+IMAGE_TAG = re.compile(r"<图片>(.*?)</图片>", re.S)
+IMAGE_PROMPT = (
+    "\n\n有一个例外: 数学公式、多列表格这类用纯文本表达不清的内容, 把那一部分写在 <图片> 和 </图片> 之间, "
+    "标签里面用 Markdown 和 LaTeX 来写 (行内公式用 $...$, 单独成行的公式用 $$...$$, 表格用 Markdown 表格), "
+    "系统会把每一段渲染成一张图片发给用户。标签外面仍然只写纯文本。"
+    "每张图片要能单独看懂, 需要的话在标签里写上小标题和简短说明; 内容简单、纯文本能说清的时候不要用图片。"
 )
 
 WX_CHUNK_BYTES = 1800  # 客服文本消息上限约 2048 字节, 留余量
@@ -604,6 +621,66 @@ def send_text(openid, text):
     return True
 
 
+def wx_upload_image(data):
+    """把一张 PNG 传成微信的临时素材, 返回 media_id; 失败抛异常."""
+    boundary = "----wxbot" + hashlib.sha1(data).hexdigest()[:16]
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="media"; filename="image.png"\r\n'
+            "Content-Type: image/png\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    res = {}
+    for attempt in (0, 1):
+        tok = access_token(force=attempt == 1)
+        req = urllib.request.Request(
+            f"{WX_API_BASE}/cgi-bin/media/upload?access_token={tok}&type=image", data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        if res.get("errcode") in (40001, 40014, 42001) and attempt == 0:
+            continue
+        break
+    if not res.get("media_id"):
+        raise RuntimeError(f"上传图片失败: {res.get('errcode')} {res.get('errmsg')}")
+    return res["media_id"]
+
+
+def send_image(openid, data):
+    res = wx_post("/cgi-bin/message/custom/send",
+                  {"touser": openid, "msgtype": "image", "image": {"media_id": wx_upload_image(data)}})
+    if res.get("errcode", 0) != 0:
+        raise RuntimeError(f"发图片失败: {res.get('errcode')} {res.get('errmsg')}")
+
+
+def send_answer(openid, answer, sources):
+    """把回答发出去: 普通文字照发, <图片> 段渲染成图片; 渲染或发送失败就把那段按文字发."""
+    tail = ("\n\n来源:\n" + "\n".join(sources)) if sources else ""
+    parts = IMAGE_TAG.split(answer) if SEND_IMAGES else [answer]
+    if len(parts) == 1:
+        return send_text(openid, answer.replace("<图片>", "").replace("</图片>", "").strip() + tail)
+    images = 0
+    last_text = max(i for i in range(0, len(parts), 2))
+    for i, part in enumerate(parts):
+        part = part.replace("<图片>", "").replace("</图片>", "").strip()
+        if i % 2 == 0:  # 文字
+            if i == last_text:
+                part = (part + tail).strip()
+            if part:
+                send_text(openid, part)
+            continue
+        if not part:
+            continue
+        try:
+            if images >= MAX_ANSWER_IMAGES:
+                raise RuntimeError("图片太多")
+            started = time.time()
+            data = _render.render(part)
+            send_image(openid, data)
+            images += 1
+            log("image sent:", len(data), "bytes,", round(time.time() - started, 1), "s")
+        except Exception as e:
+            log("image failed, sent as text:", repr(e)[:200])
+            send_text(openid, part)
+    return True
+
+
 def send_typing(openid):
     try:
         wx_post("/cgi-bin/message/custom/typing", {"touser": openid, "command": "Typing"})
@@ -749,7 +826,7 @@ class TruncatedEmpty(Exception):
 def ask_claude(messages, settings, usage_out=None):
     max_tokens = max(MAX_TOKENS, EFFORT_TOKENS.get(settings["effort"], 128000))
     body = {"model": settings["model"], "max_tokens": max_tokens,
-            "system": SYSTEM_PROMPT, "messages": to_api_messages(messages),
+            "system": SYSTEM_PROMPT + (IMAGE_PROMPT if SEND_IMAGES else ""), "messages": to_api_messages(messages),
             # 提示缓存: 每次都要重发的对话历史, 在保留期内再发时按很低的折扣计费
             "cache_control": {"type": "ephemeral", "ttl": "1h"} if CACHE_TTL == "1h" else {"type": "ephemeral"}}
     if settings["effort"]:
@@ -859,9 +936,7 @@ def handle_text(openid, content, settings=None):
             history[openid] = msgs
             save_json("history.json", history)
             cleanup_images(history)
-        if sources:
-            answer += "\n\n来源:\n" + "\n".join(sources)
-        send_text(openid, answer)
+        send_answer(openid, answer, sources)
 
 
 def is_duplicate(msg_id):

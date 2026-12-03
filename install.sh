@@ -4,6 +4,14 @@ set -e
 [ "$(id -u)" = 0 ] || { echo "请用 root 运行"; exit 1; }
 cd /opt/wxbot
 command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3; }
+# 发图片要用的渲染工具 (约 800MB). 装不上也不影响文字功能, 程序会自动关掉发图.
+RENDER_PKGS="chromium-headless-shell fonts-noto-cjk libjs-katex fonts-katex python3-markdown python3-pil"
+if ! dpkg -s $RENDER_PKGS >/dev/null 2>&1; then
+  echo "正在安装渲染工具 (只在第一次需要, 要几分钟)..."
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $RENDER_PKGS \
+    || echo "渲染工具没装上, 机器人仍可用, 只是不能发图片。"
+fi
 
 if [ ! -f /etc/wxbot.env ]; then
   cp wxbot.env.example /etc/wxbot.env
