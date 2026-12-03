@@ -31,7 +31,7 @@ ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY")
 MODEL = env("MODEL", "claude-fable-5-2")
 MAX_TOKENS = int(env("MAX_TOKENS", "8000"))  # 输出上限的下限; 实际值按思考强度放大 (见 EFFORT_TOKENS)
 # 思考和正文共用输出上限, 思考越深要留得越多, 否则思考把额度用光就没有正文了
-EFFORT_TOKENS = {"": 16000, "low": 16000, "medium": 16000, "high": 32000, "xhigh": 48000, "max": 64000}
+EFFORT_TOKENS = {"": 128000, "low": 128000, "medium": 128000, "high": 128000, "xhigh": 128000, "max": 128000}  # 128K 是这几个模型的输出上限
 DEFAULT_EFFORT = env("EFFORT", "medium")  # 设为空 = 用模型自己的默认思考强度
 DEFAULT_SEARCH = env("SEARCH", "on").lower() in ("on", "1", "true", "yes")
 SEARCH_MAX_USES = int(env("SEARCH_MAX_USES", "0"))  # 每条回答最多搜几次; 0 = 不限
@@ -111,7 +111,7 @@ HELP_TEXT = (
 
 _lock = threading.Lock()  # 保护 history / owner / seen
 _pending_images = {}  # openid -> [{"url":..., "media_id":...}], 等下一条文字一起发给 Claude
-MAX_PENDING_IMAGES = 4
+MAX_PENDING_IMAGES = 10
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _user_locks = {}  # 每个用户串行处理, 避免两条消息的回答交错
 _seen = {}  # MsgId -> 时间, 用来丢弃微信的重试
@@ -326,10 +326,10 @@ def stranger_reply(openid, content):
             if len(data["allowed"]) >= MAX_FRIENDS:
                 return "这是私人助手, 名额已满, 请联系主人。"
             data["pending"].pop(openid, None)
-            data["allowed"][openid] = {"note": content[:40], "since": int(time.time())}
+            data["allowed"][openid] = {"note": content[:100], "since": int(time.time())}
             save_json("friends.json", data)
             log("friend joined by qr:", code)
-            notify = f"有人扫码加入了 (代码 {code}), 第一句话: {content[:40]}\n不认识的话发 /remove {code}"
+            notify = f"有人扫码加入了 (代码 {code}), 第一句话: {content[:100]}\n不认识的话发 /remove {code}"
             reply = None  # 直接当朋友处理这条消息
         elif passcode:
             today = time.strftime("%Y-%m-%d")
@@ -354,10 +354,10 @@ def stranger_reply(openid, content):
                 return "已经通知主人了, 批准后就能用。"
             if len(data["pending"]) >= 10 or len(data["allowed"]) >= MAX_FRIENDS:
                 return "这是私人助手, 目前不接受新的申请。"
-            data["pending"][openid] = {"note": content[:40], "since": int(time.time())}
+            data["pending"][openid] = {"note": content[:100], "since": int(time.time())}
             save_json("friends.json", data)
             log("friend request:", code)
-            notify = f"有人申请使用 (代码 {code}), 留言: {content[:40]}\n发 /allow {code} 批准, /deny {code} 拒绝"
+            notify = f"有人申请使用 (代码 {code}), 留言: {content[:100]}\n发 /allow {code} 批准, /deny {code} 拒绝"
             reply = "这是私人助手。已通知主人, 批准后就能用了。"
     if owner and notify:
         threading.Thread(target=send_text, args=(owner, notify), daemon=True).start()
@@ -608,7 +608,7 @@ class TruncatedEmpty(Exception):
 
 
 def ask_claude(messages, settings):
-    max_tokens = max(MAX_TOKENS, EFFORT_TOKENS.get(settings["effort"], 16000))
+    max_tokens = max(MAX_TOKENS, EFFORT_TOKENS.get(settings["effort"], 128000))
     body = {"model": settings["model"], "max_tokens": max_tokens,
             "system": SYSTEM_PROMPT, "messages": to_api_messages(messages)}
     if settings["effort"]:
@@ -621,7 +621,7 @@ def ask_claude(messages, settings):
     headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01"}
     texts, sources, res = [], [], {}
     for _ in range(20):  # 搜索时服务端可能分几段返回 (pause_turn), 接着要就行
-        res = http_json(f"{ANTHROPIC_BASE}/v1/messages", body, headers=headers, timeout=900)
+        res = http_json(f"{ANTHROPIC_BASE}/v1/messages", body, headers=headers, timeout=1800)
         for block in res.get("content", []):
             if block.get("type") != "text":
                 continue
