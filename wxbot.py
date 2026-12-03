@@ -71,7 +71,7 @@ EFFORT_ALIASES = {"low": "low", "低": "low", "medium": "medium", "中": "medium
                   "超高": "xhigh", "max": "max", "最高": "max"}
 ON_WORDS = {"on", "开", "开启", "1"}
 OFF_WORDS = {"off", "关", "关闭", "0"}
-OWNER_ONLY = ("/friends", "/朋友", "/allow", "/deny", "/remove", "/join", "/code", "/口令")
+OWNER_ONLY = ("/friends", "/朋友", "/allow", "/deny", "/remove", "/join", "/code", "/口令", "/usage", "/用量")
 FRIEND_HELP = (
     "直接发文字提问即可。底部菜单可以切换, 也可以发指令:\n"
     "/model sonnet|opus|haiku|fable  切换模型\n"
@@ -106,6 +106,7 @@ HELP_TEXT = (
     "/search on|off  联网搜索\n"
     "/status  查看当前设置\n"
     "/new  开始新对话\n"
+    "/usage  每个人的用量和估算花费\n"
     "/friends  朋友名单和待批准的申请\n"
     "/join open|approve|code 口令  朋友的加入方式\n"
     "/allow 代码, /deny 代码, /remove 代码  批准、拒绝、移除朋友"
@@ -243,6 +244,8 @@ def owner_friend_command(cmd, arg, arg_full=""):
     """/friends /allow /deny /remove; 返回回复文字, 不是这类指令返回 None."""
     if cmd in ("/friends", "/朋友"):
         return friends_text()
+    if cmd in ("/usage", "/用量", "用量"):
+        return usage_reply(get_owner())
     if cmd in ("/join", "/code", "/口令"):
         words = arg_full.split()
         if cmd != "/join":  # 旧写法: /code 口令, /code off
@@ -295,6 +298,113 @@ def owner_friend_command(cmd, arg, arg_full=""):
     if notify:
         threading.Thread(target=send_text, args=notify, daemon=True).start()
     return reply
+
+
+# ---------- 用量统计 ----------
+
+# 每百万 token 的美元价格: (输入, 输出, 缓存读取). 只用于估算, 实际以 Claude Console 账单为准.
+PRICES = {
+    "claude-fable-5-2": (8.0, 40.0, 0.20),
+    "claude-opus-5-5": (4.0, 20.0, 0.20),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.10),
+    "claude-haiku-5-5": (0.10, 0.50, 0.01),
+}
+SEARCH_PRICE = 0.01  # 每次联网搜索的估算价格 (美元)
+USAGE_KEEP_DAYS = 90
+USAGE_KEYS = ("in", "cr", "cw5", "cw1", "out", "search")
+
+
+def add_usage(total, usage):
+    """把一次 API 返回的 usage 累加进 total."""
+    cw = usage.get("cache_creation_input_tokens") or 0
+    detail = usage.get("cache_creation") or {}
+    cw1 = detail.get("ephemeral_1h_input_tokens")
+    if cw1 is None:  # 没给明细时按当前配置的档位算
+        cw1 = cw if CACHE_TTL == "1h" else 0
+    add = {"in": usage.get("input_tokens") or 0, "cr": usage.get("cache_read_input_tokens") or 0,
+           "cw1": cw1, "cw5": max(cw - cw1, 0), "out": usage.get("output_tokens") or 0,
+           "search": (usage.get("server_tool_use") or {}).get("web_search_requests") or 0}
+    for k, v in add.items():
+        total[k] = total.get(k, 0) + v
+
+
+def record_usage(openid, model, used):
+    if not used:
+        return
+    today = time.strftime("%Y-%m-%d")
+    with _lock:
+        data = load_json("tokens.json", {})
+        row = data.setdefault(today, {}).setdefault(openid, {}).setdefault(model, {})
+        for k in USAGE_KEYS:
+            row[k] = row.get(k, 0) + used.get(k, 0)
+        row["n"] = row.get("n", 0) + 1
+        for day in sorted(data)[:-USAGE_KEEP_DAYS]:
+            del data[day]
+        save_json("tokens.json", data)
+
+
+def usage_cost(model, row):
+    """估算花费 (美元); 不认识的模型返回 None."""
+    price = PRICES.get(model)
+    if not price:
+        return None
+    p_in, p_out, p_read = price
+    return (row.get("in", 0) * p_in + row.get("cw5", 0) * p_in * 1.25 + row.get("cw1", 0) * p_in * 2
+            + row.get("cr", 0) * p_read + row.get("out", 0) * p_out) / 1e6 + row.get("search", 0) * SEARCH_PRICE
+
+
+def _fmt_k(n):
+    return f"{n / 1000:.0f}K" if n >= 10000 else (f"{n / 1000:.1f}K" if n >= 1000 else str(n))
+
+
+def usage_text():
+    data = load_json("tokens.json", {})
+    if not data:
+        return "还没有用量记录 (从这次升级之后开始统计)。"
+    owner, friends = get_owner(), load_friends()["allowed"]
+    today = time.strftime("%Y-%m-%d")
+    week = time.strftime("%Y-%m-%d", time.localtime(time.time() - 6 * 86400))
+    spans = [("今天", lambda d: d == today), ("近7天", lambda d: d >= week), ("累计", lambda d: True)]
+    people = {}  # openid -> [每个时间段的 {n, cost, unknown, tokens...}]
+    for day, users in data.items():
+        for openid, models in users.items():
+            stats = people.setdefault(openid, [dict.fromkeys(USAGE_KEYS + ("n",), 0) | {"cost": 0.0} for _ in spans])
+            for model, row in models.items():
+                cost = usage_cost(model, row)
+                for i, (_, match) in enumerate(spans):
+                    if match(day):
+                        for k in USAGE_KEYS + ("n",):
+                            stats[i][k] += row.get(k, 0)
+                        stats[i]["cost"] += cost or 0.0
+
+    def name(openid):
+        if openid == owner:
+            return "主人"
+        note = (friends.get(openid) or {}).get("note", "")
+        return friend_code(openid) + (f" ({note[:12]})" if note else "" if openid in friends else " (已移除)")
+
+    lines = [f"用量 (自 {min(data)} 起, 估算):"]
+    total = [dict(n=0, cost=0.0) for _ in spans]
+    for openid, stats in sorted(people.items(), key=lambda kv: -kv[1][2]["cost"]):
+        lines.append(name(openid) + ":")
+        lines.append("  " + " | ".join(f"{label} {st['n']}条 ${st['cost']:.2f}" for (label, _), st in zip(spans, stats)))
+        t = stats[2]
+        lines.append(f"  累计 token: 输入 {_fmt_k(t['in'])}, 缓存读 {_fmt_k(t['cr'])}, "
+                     f"缓存写 {_fmt_k(t['cw5'] + t['cw1'])}, 输出 {_fmt_k(t['out'])}, 搜索 {t['search']}次")
+        for i, st in enumerate(stats):
+            total[i]["n"] += st["n"]
+            total[i]["cost"] += st["cost"]
+    lines.append("合计: " + " | ".join(f"{label} {t['n']}条 ${t['cost']:.2f}" for (label, _), t in zip(spans, total)))
+    lines.append("金额按公开价格估算, 输出含思考; 实际以 Claude Console 账单为准。")
+    return "\n".join(lines)
+
+
+def usage_reply(openid):
+    text = usage_text()
+    if len(text.encode("utf-8")) <= WX_CHUNK_BYTES:
+        return text
+    threading.Thread(target=send_text, args=(openid, text), daemon=True).start()  # 太长, 走主动推送分条发
+    return "用量比较长, 分几条发给你。"
 
 
 def friend_quota_ok(openid):
@@ -636,7 +746,7 @@ class TruncatedEmpty(Exception):
     """输出上限全被思考用光, 一个字的正文都没写出来."""
 
 
-def ask_claude(messages, settings):
+def ask_claude(messages, settings, usage_out=None):
     max_tokens = max(MAX_TOKENS, EFFORT_TOKENS.get(settings["effort"], 128000))
     body = {"model": settings["model"], "max_tokens": max_tokens,
             "system": SYSTEM_PROMPT, "messages": to_api_messages(messages),
@@ -662,6 +772,8 @@ def ask_claude(messages, settings):
                 if url and url not in sources:
                     sources.append(url)
         usage = res.get("usage", {})
+        if usage_out is not None:
+            add_usage(usage_out, usage)
         log("claude ok:", settings["model"], "in", usage.get("input_tokens"),
             "cache_read", usage.get("cache_read_input_tokens"),
             "cache_write", usage.get("cache_creation_input_tokens"),
@@ -693,6 +805,15 @@ def api_error_text(e):
     return f"调用 Claude 出错 (HTTP {e.code}): {hint}"
 
 
+def ask_and_record(openid, msgs, settings):
+    """调 Claude 并把这次的用量记到这个人名下 (出错或被截断也照记, 因为钱已经花了)."""
+    used = {}
+    try:
+        return ask_claude(msgs, settings, used)
+    finally:
+        record_usage(openid, settings["model"], used)
+
+
 def handle_text(openid, content, settings=None):
     lock = _user_locks.setdefault(openid, threading.Lock())
     with lock:
@@ -718,7 +839,7 @@ def handle_text(openid, content, settings=None):
         msgs = trim_history(msgs)
         send_typing(openid)
         try:
-            answer, sources = ask_claude(msgs, settings or get_settings(openid))
+            answer, sources = ask_and_record(openid, msgs, settings or get_settings(openid))
         except urllib.error.HTTPError as e:
             send_text(openid, api_error_text(e))
             return
