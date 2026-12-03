@@ -43,6 +43,7 @@ FRIEND_MODEL = env("FRIEND_MODEL")  # 朋友用的模型; 留空 = 和默认模�
 FRIEND_NOTICE = "回答由 AI 生成, 可能出错, 健康、法律、财务类问题请以专业人士意见为准。"
 MAX_TURNS = int(env("MAX_TURNS", "0"))  # 最多保留多少轮对话; 0 = 不按轮数限制
 HISTORY_TOKENS = int(env("HISTORY_TOKENS", "100000"))  # 对话历史大约保留多少 token (估算值)
+CACHE_TTL = env("CACHE_TTL", "1h")  # 提示缓存保留多久: 1h 或 5m
 OWNER_OPENID = env("OWNER_OPENID")  # 留空则第一个发消息的人成为主人
 BIND = env("BIND", "127.0.0.1")
 PORT = int(env("PORT", "8080"))
@@ -639,8 +640,8 @@ def ask_claude(messages, settings):
     max_tokens = max(MAX_TOKENS, EFFORT_TOKENS.get(settings["effort"], 128000))
     body = {"model": settings["model"], "max_tokens": max_tokens,
             "system": SYSTEM_PROMPT, "messages": to_api_messages(messages),
-            # 提示缓存: 每次都要重发的对话历史, 5 分钟内再发时按约一折计费
-            "cache_control": {"type": "ephemeral"}}
+            # 提示缓存: 每次都要重发的对话历史, 在保留期内再发时按很低的折扣计费
+            "cache_control": {"type": "ephemeral", "ttl": "1h"} if CACHE_TTL == "1h" else {"type": "ephemeral"}}
     if settings["effort"]:
         body["output_config"] = {"effort": settings["effort"]}
     if settings["search"]:
