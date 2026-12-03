@@ -34,7 +34,7 @@ MAX_TOKENS = int(env("MAX_TOKENS", "8000"))  # 输出上限的下限; 实际值�
 EFFORT_TOKENS = {"": 16000, "low": 16000, "medium": 16000, "high": 32000, "xhigh": 48000, "max": 64000}
 DEFAULT_EFFORT = env("EFFORT", "medium")  # 设为空 = 用模型自己的默认思考强度
 DEFAULT_SEARCH = env("SEARCH", "on").lower() in ("on", "1", "true", "yes")
-SEARCH_MAX_USES = int(env("SEARCH_MAX_USES", "3"))
+SEARCH_MAX_USES = int(env("SEARCH_MAX_USES", "0"))  # 每条回答最多搜几次; 0 = 不限
 MAX_FRIENDS = int(env("MAX_FRIENDS", "10"))  # 最多批准几位朋友
 FRIEND_DAILY_LIMIT = int(env("FRIEND_DAILY_LIMIT", "0"))  # 每位朋友每天最多几条; 0 = 不限
 FRIEND_CAN_SWITCH = env("FRIEND_CAN_SWITCH", "on").lower() in ("on", "1", "true", "yes")  # 朋友能否自己切换模型/思考/搜索
@@ -614,11 +614,13 @@ def ask_claude(messages, settings):
     if settings["effort"]:
         body["output_config"] = {"effort": settings["effort"]}
     if settings["search"]:
-        body["tools"] = [{"type": "web_search_20250305", "name": "web_search",
-                          "max_uses": SEARCH_MAX_USES}]
+        tool = {"type": "web_search_20250305", "name": "web_search"}
+        if SEARCH_MAX_USES > 0:
+            tool["max_uses"] = SEARCH_MAX_USES
+        body["tools"] = [tool]
     headers = {"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01"}
     texts, sources, res = [], [], {}
-    for _ in range(4):  # 搜索时服务端可能分几段返回 (pause_turn), 接着要就行
+    for _ in range(20):  # 搜索时服务端可能分几段返回 (pause_turn), 接着要就行
         res = http_json(f"{ANTHROPIC_BASE}/v1/messages", body, headers=headers, timeout=900)
         for block in res.get("content", []):
             if block.get("type") != "text":
@@ -639,7 +641,7 @@ def ask_claude(messages, settings):
         if not answer:
             raise TruncatedEmpty()
         answer += "\n\n(回答太长被截断了, 发\"继续\"我接着写)"
-    return answer.strip(), sources[:3]
+    return answer.strip(), sources
 
 
 def api_error_text(e):
