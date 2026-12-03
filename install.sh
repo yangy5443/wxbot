@@ -26,6 +26,11 @@ if [ ! -f /opt/wxbot/.v3-defaults ]; then
   rm -f /var/lib/wxbot/settings.json /var/lib/private/wxbot/settings.json
   touch /opt/wxbot/.v3-defaults
 fi
+# v12: 对话记忆改为按 token 算 (HISTORY_TOKENS), 旧的 20 轮上限只在第一次升级时去掉一次
+if [ ! -f /opt/wxbot/.v12-history ]; then
+  sed -i 's/^MAX_TURNS=20$/MAX_TURNS=0/' /etc/wxbot.env
+  touch /opt/wxbot/.v12-history
+fi
 chmod 600 /etc/wxbot.env
 
 cp wxbot.service /etc/systemd/system/wxbot.service

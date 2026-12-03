@@ -41,7 +41,8 @@ FRIEND_CAN_SWITCH = env("FRIEND_CAN_SWITCH", "on").lower() in ("on", "1", "true"
 JOIN_MODE = env("JOIN_MODE", "open")  # open=扫码即用, approve=逐个批准, code=口令
 FRIEND_MODEL = env("FRIEND_MODEL")  # 朋友用的模型; 留空 = 和默认模型相同
 FRIEND_NOTICE = "回答由 AI 生成, 可能出错, 健康、法律、财务类问题请以专业人士意见为准。"
-MAX_TURNS = int(env("MAX_TURNS", "20"))  # 保留最近多少轮对话
+MAX_TURNS = int(env("MAX_TURNS", "0"))  # 最多保留多少轮对话; 0 = 不按轮数限制
+HISTORY_TOKENS = int(env("HISTORY_TOKENS", "100000"))  # 对话历史大约保留多少 token (估算值)
 OWNER_OPENID = env("OWNER_OPENID")  # 留空则第一个发消息的人成为主人
 BIND = env("BIND", "127.0.0.1")
 PORT = int(env("PORT", "8080"))
@@ -589,6 +590,33 @@ def to_api_messages(messages):
     return out
 
 
+def estimate_tokens(messages):
+    """粗略估算一段历史占多少 token: 中日韩文字约 1.5/字, 其他约 0.3/字符, 图片按 2500 一张."""
+    total = 0.0
+    for m in messages:
+        blocks = [{"type": "text", "text": m["content"]}] if isinstance(m["content"], str) else m["content"]
+        for b in blocks:
+            if b.get("type") == "text":
+                total += sum(1.5 if ord(c) >= 0x2E80 else 0.3 for c in b.get("text", ""))
+            else:
+                total += 2500
+    return int(total)
+
+
+def trim_history(msgs):
+    """历史超过上限时一次性裁到上限的六成 (而不是每条裁一点), 这样裁完后提示缓存还能连续命中."""
+    if MAX_TURNS > 0:
+        msgs = msgs[-MAX_TURNS * 2:]
+    if HISTORY_TOKENS > 0 and estimate_tokens(msgs) > HISTORY_TOKENS:
+        before = len(msgs)
+        while len(msgs) > 2 and estimate_tokens(msgs) > HISTORY_TOKENS * 0.6:
+            msgs = msgs[2:]
+        log("history trimmed:", before, "->", len(msgs), "messages")
+    while msgs and msgs[0]["role"] != "user":  # 截断后必须从 user 开始
+        msgs.pop(0)
+    return msgs
+
+
 def cleanup_images(history):
     """删掉不再被任何对话引用的图片文件."""
     used = {b["file"] for msgs in history.values() for m in msgs
@@ -610,7 +638,9 @@ class TruncatedEmpty(Exception):
 def ask_claude(messages, settings):
     max_tokens = max(MAX_TOKENS, EFFORT_TOKENS.get(settings["effort"], 128000))
     body = {"model": settings["model"], "max_tokens": max_tokens,
-            "system": SYSTEM_PROMPT, "messages": to_api_messages(messages)}
+            "system": SYSTEM_PROMPT, "messages": to_api_messages(messages),
+            # 提示缓存: 每次都要重发的对话历史, 5 分钟内再发时按约一折计费
+            "cache_control": {"type": "ephemeral"}}
     if settings["effort"]:
         body["output_config"] = {"effort": settings["effort"]}
     if settings["search"]:
@@ -632,6 +662,8 @@ def ask_claude(messages, settings):
                     sources.append(url)
         usage = res.get("usage", {})
         log("claude ok:", settings["model"], "in", usage.get("input_tokens"),
+            "cache_read", usage.get("cache_read_input_tokens"),
+            "cache_write", usage.get("cache_creation_input_tokens"),
             "out", usage.get("output_tokens"), "stop", res.get("stop_reason"))
         if res.get("stop_reason") != "pause_turn":
             break
@@ -682,9 +714,7 @@ def handle_text(openid, content, settings=None):
             msgs.append({"role": "user", "content": blocks + [{"type": "text", "text": content}]})
         else:
             msgs.append({"role": "user", "content": content})
-        msgs = msgs[-MAX_TURNS * 2:]
-        while msgs and msgs[0]["role"] != "user":  # 截断后必须从 user 开始
-            msgs.pop(0)
+        msgs = trim_history(msgs)
         send_typing(openid)
         try:
             answer, sources = ask_claude(msgs, settings or get_settings(openid))
